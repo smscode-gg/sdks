@@ -46,7 +46,8 @@ with client:
         # otp_message set and can_cancel=False, so re-read capabilities first.
         current = client.v1.orders.get(order_id)
         if current["can_finish"]:
-            print("SMS received:", current.get("otp_message") or "no classified code")
+            text = current.get("otp_message_decoded") or current.get("otp_message")
+            print("SMS received:", text or "no classified code")
             client.orders.finish(order_id)
         elif current["can_cancel"]:
             client.orders.cancel(order_id)
@@ -72,6 +73,8 @@ with client:
 
     # Routed order to that operator. operator_id / max_price / min_price are valid only with
     # catalog_product_id (max_price/min_price are USD decimal strings on /v2, IDR integers on /v1).
+    # Spell the names exactly: the API ignores a name it does not know, so a misspelt max_price
+    # sets no ceiling.
     created = client.orders.create({
         "catalog_product_id": product.catalog_product_id,
         "operator_id": op.operator_id,
@@ -115,7 +118,7 @@ second = client.orders.wait_for_otp(
     timeout_ms=120_000,
 )
 
-print("latest SMS:", second.order.get("otp_message"))
+print("latest SMS:", second.order.get("otp_message_decoded") or second.order.get("otp_message"))
 # second.otp_code can equal the old code after a text/link-only follow-up.
 client.orders.finish(order_id)
 ```
@@ -156,18 +159,40 @@ client.orders.finish(int(child["id"]))
 ## Idempotent order create
 
 Order create is money-sensitive. The SDK resolves an idempotency key before the
-request, sends it as `idempotency-key`, and attaches it to create errors.
+request, sends it as `Idempotency-Key`, and attaches it to create errors.
+
+For multi-quantity requests (`quantity > 1`), SMSCode checks
+`balance >= quantity * unit_price` at the first eligible tier before buying
+anything and refuses an unaffordable batch with `InsufficientBalanceError`
+(`409 INSUFFICIENT_BALANCE`, zero orders and zero charges on pre-debit refusal).
+Do not assume `409 INSUFFICIENT_BALANCE` released the key from the error code
+alone — after topping up, start a new attempt with a fresh `idempotency_key`.
+Because items run serially after the first debit, a concurrent spend on the same
+account, a pricier fallback after an upstream failure, an upstream error on
+later items, or a service restart can still return created `orders` with
+`failed_count > 0`; if a large batch times out on the client, retry with the
+same `idempotency_key` (`409 REQUEST_IN_PROGRESS` while settling, then every
+created order if any succeeded, the stored terminal error if it ended `FAILED`
+after a debit, or a fresh execution if a zero-ledger failure released the
+claim).
 
 ```py
-from smscode import SmscodeError
+from smscode import (
+    InsufficientBalanceError,
+    NetworkError,
+    RequestInProgressError,
+    TimeoutError,
+)
 
 try:
     created = client.orders.create(body)
-except SmscodeError as err:
+except InsufficientBalanceError:
+    # Confirmed terminal 409: top up, then start a new attempt with a fresh key.
+    raise
+except (NetworkError, TimeoutError, RequestInProgressError) as err:
     if err.idempotency_key is None:
         raise
-    # Retry the exact same body with the same key. Never mint a fresh key for
-    # the same attempted create.
+    # Unknown outcome: retry the exact same body with the same key.
     created = client.orders.create(body, idempotency_key=err.idempotency_key)
 ```
 

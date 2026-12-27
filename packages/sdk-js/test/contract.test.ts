@@ -21,7 +21,7 @@
  * drift-check. A small ajv-harness unit test runs UNCONDITIONALLY so the
  * validation logic itself is proven offline (known-good + known-bad fixtures).
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -33,6 +33,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { SmscodeClient } from "../src/client.js";
 import { policyCounts, policyViolations, strictView } from "./openapi-policy.js";
+import { openApiViolations } from "./openapi-validator.js";
 import {
   SmscodeError,
   UnauthorizedError,
@@ -62,6 +63,8 @@ if (!RUN_LIVE) {
 const HERE = dirname(fileURLToPath(import.meta.url));
 /** Path to the single source of contract truth. */
 const OPENAPI_PATH = resolve(HERE, "../../../docs/openapi/openapi.yaml");
+const AI_MD_PATH = resolve(HERE, "../../../docs/ai.md");
+const LLMS_TXT_PATH = resolve(HERE, "../../../apps/web/public/llms.txt");
 /** A synthetic base `$id` the whole document is registered under. */
 const OPENAPI_BASE_ID = "https://smscode.gg/openapi.json";
 
@@ -620,6 +623,571 @@ describe("compatibility policy lock", () => {
     const validate = harness.schemaValidator("V2CreateOrderRequest");
     validate({ catalog_product_id: 88, x: 1 });
     expect((validate.errors ?? []).some((e) => e.keyword === "additionalProperties")).toBe(true);
+  });
+});
+
+// ───── OpenAPI 3.1 structural and semantic validation ─────
+describe("OpenAPI 3.1 validation", () => {
+  const load = (): Record<string, unknown> =>
+    yaml.load(readFileSync(OPENAPI_PATH, "utf8"), {
+      schema: yaml.JSON_SCHEMA,
+    }) as Record<string, unknown>;
+  type Obj = Record<string, unknown>;
+  const at = (root: unknown, ...path: string[]): Obj => {
+    let node = root;
+    for (const key of path) node = (node as Obj)[key];
+    return node as Obj;
+  };
+
+  it("the published document is valid OpenAPI 3.1", () => {
+    expect(openApiViolations(load())).toEqual([]);
+  });
+
+  const invalidCases: Array<[string, string, (doc: Record<string, unknown>) => void]> = [
+    [
+      "a path template expression with no matching path parameter (/v1/orders/{missing} with id)",
+      "missing",
+      (doc) => {
+        const paths = at(doc, "paths");
+        paths["/v1/orders/{missing}"] = paths["/v1/orders/{id}"];
+        delete paths["/v1/orders/{id}"];
+      },
+    ],
+    [
+      "a path template expression whose operation omits the path parameter",
+      'path template expression "{id}" has no matching path parameter',
+      (doc) => {
+        delete at(doc, "paths", "/v1/orders/{id}", "get").parameters;
+      },
+    ],
+    [
+      "an extra path parameter that does not appear in its path template",
+      'path parameter "extra" does not appear in path template /v1/orders/{id}',
+      (doc) => {
+        const params = at(doc, "paths", "/v1/orders/{id}", "get").parameters as unknown[];
+        params.push({
+          name: "extra",
+          in: "path",
+          required: true,
+          schema: { type: "string" },
+        });
+      },
+    ],
+    [
+      "a path parameter with required: false (schema form)",
+      'path parameter "id" must set required: true',
+      (doc) => {
+        at(doc, "paths", "/v1/orders/{id}", "get").parameters = [
+          { name: "id", in: "path", required: false, schema: { type: "integer" } },
+        ];
+      },
+    ],
+    [
+      "a path parameter with required omitted (content form)",
+      'path parameter "id" must set required: true',
+      (doc) => {
+        at(doc, "paths", "/v1/orders/{id}", "get").parameters = [
+          { name: "id", in: "path", content: { "text/plain": { schema: { type: "string" } } } },
+        ];
+      },
+    ],
+    [
+      "a component path parameter with required: false",
+      '#/components/parameters/OrderIdPath: path parameter "id" must set required: true',
+      (doc) => {
+        at(doc, "components", "parameters", "OrderIdPath").required = false;
+      },
+    ],
+    [
+      "a duplicated parameter $ref",
+      "duplicate parameter (id, in: path)",
+      (doc) => {
+        const params = at(doc, "paths", "/v1/orders/{id}", "get").parameters as unknown[];
+        params.push({ $ref: "#/components/parameters/OrderIdPath" });
+      },
+    ],
+    [
+      "a parameter $ref duplicated by an inline parameter with the same (name, in)",
+      "duplicate parameter (id, in: path)",
+      (doc) => {
+        const params = at(doc, "paths", "/v1/orders/{id}", "get").parameters as unknown[];
+        params.push({
+          name: "id",
+          in: "path",
+          required: true,
+          schema: { type: "integer" },
+        });
+      },
+    ],
+    [
+      "two inline query parameters with the same (name, in)",
+      "duplicate parameter (limit, in: query)",
+      (doc) => {
+        at(doc, "paths", "/v1/balance", "get").parameters = [
+          { name: "limit", in: "query", schema: { type: "integer" } },
+          { name: "limit", in: "query", schema: { type: "integer" } },
+        ];
+      },
+    ],
+    [
+      "equivalent templated paths (/v1/orders/{other} beside /v1/orders/{id})",
+      "equivalent templated path to /v1/orders/{id}",
+      (doc) => {
+        at(doc, "paths")["/v1/orders/{other}"] = {
+          get: {
+            operationId: "getV1OrderOther",
+            parameters: [
+              { name: "other", in: "path", required: true, schema: { type: "integer" } },
+            ],
+            responses: { "204": { description: "ok" } },
+          },
+        };
+      },
+    ],
+    [
+      "a duplicate operationId across path operations",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "paths", "/v2/balance", "get").operationId = firstId;
+      },
+    ],
+    [
+      "a duplicate operationId between a path operation and a webhook operation",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "webhooks", "orderEvent", "post").operationId = firstId;
+      },
+    ],
+    [
+      "a duplicated top-level tag name",
+      'duplicate top-level tag "v1"',
+      (doc) => {
+        (doc.tags as unknown[]).push({ name: "v1", description: "duplicate tag" });
+      },
+    ],
+    [
+      "a malformed security requirement (non-array scopes)",
+      "/security/0/bearerAuth",
+      (doc) => {
+        doc.security = [{ bearerAuth: "read" }];
+      },
+    ],
+    [
+      "a security requirement referencing an undefined security scheme",
+      'undefined security scheme "nonexistentAuth"',
+      (doc) => {
+        doc.security = [{ nonexistentAuth: [] }];
+      },
+    ],
+    [
+      "a non-string $ref in a schema",
+      "/components/schemas/V2Balance/properties/balance/$ref",
+      (doc) => {
+        at(doc, "components", "schemas", "V2Balance", "properties").balance = { $ref: 7 };
+      },
+    ],
+    [
+      "a non-string operationId",
+      "/paths/~1v1~1balance/get/operationId",
+      (doc) => {
+        at(doc, "paths", "/v1/balance", "get").operationId = 42;
+      },
+    ],
+    [
+      "a non-3.1 openapi version",
+      "/openapi",
+      (doc) => {
+        doc.openapi = "3.0.3";
+      },
+    ],
+    [
+      "an unknown top-level OpenAPI field",
+      "unevaluated",
+      (doc) => {
+        doc.unexpectedTopLevelField = true;
+      },
+    ],
+    [
+      "an invalid embedded JSON Schema type",
+      "/components/schemas/V2Balance/properties/balance/type",
+      (doc) => {
+        at(doc, "components", "schemas", "V2Balance", "properties").balance = {
+          type: "not-a-json-type",
+        };
+      },
+    ],
+    [
+      "an invalid OpenAPI Schema Object discriminator",
+      "/components/schemas/V2Balance/discriminator",
+      (doc) => {
+        at(doc, "components", "schemas", "V2Balance").discriminator = { bogus: 1 };
+      },
+    ],
+    [
+      "an invalid media-range key in response content",
+      "media-range",
+      (doc) => {
+        at(doc, "paths", "/v1/balance", "get", "responses", "200", "content")["not a media range"] = {
+          schema: { type: "string" },
+        };
+      },
+    ],
+    [
+      "a malformed path template with an empty expression",
+      "invalid path template",
+      (doc) => {
+        at(doc, "paths")["/v1/orders/{}"] = {
+          get: {
+            operationId: "getV1OrderEmptyTemplate",
+            responses: { "204": { description: "ok" } },
+          },
+        };
+      },
+    ],
+    [
+      "a referenced Path Item whose local sibling operation duplicates an operationId",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "components").pathItems = {
+          SharedGet: {
+            get: {
+              operationId: "getSharedItem",
+              responses: { "204": { description: "ok" } },
+            },
+          },
+        };
+        at(doc, "paths")["/v1/shared-item"] = {
+          $ref: "#/components/pathItems/SharedGet",
+          post: {
+            operationId: firstId,
+            responses: { "204": { description: "ok" } },
+          },
+        };
+      },
+    ],
+    [
+      "a referenced Path Item whose local sibling operation uses an undefined security scheme",
+      'undefined security scheme "nonexistentAuth"',
+      (doc) => {
+        at(doc, "components").pathItems = {
+          SharedGet: {
+            get: {
+              operationId: "getSharedItem",
+              responses: { "204": { description: "ok" } },
+            },
+          },
+        };
+        at(doc, "paths")["/v1/shared-item"] = {
+          $ref: "#/components/pathItems/SharedGet",
+          post: {
+            operationId: "postSharedItem",
+            security: [{ nonexistentAuth: [] }],
+            responses: { "204": { description: "ok" } },
+          },
+        };
+      },
+    ],
+    [
+      "a referenced Path Item with an overlapping local operation field",
+      "overlaps with referenced #/components/pathItems/SharedGet",
+      (doc) => {
+        at(doc, "components").pathItems = {
+          SharedGet: {
+            get: {
+              operationId: "getSharedItem",
+              responses: { "204": { description: "ok" } },
+            },
+          },
+        };
+        at(doc, "paths")["/v1/shared-item"] = {
+          $ref: "#/components/pathItems/SharedGet",
+          get: {
+            operationId: "getLocalItem",
+            responses: { "204": { description: "ok" } },
+          },
+        };
+      },
+    ],
+    [
+      "a referenced Path Item with an overlapping local parameters field",
+      "overlaps with referenced #/components/pathItems/SharedParams",
+      (doc) => {
+        at(doc, "components").pathItems = {
+          SharedParams: {
+            parameters: [{ $ref: "#/components/parameters/OrderIdPath" }],
+            get: {
+              operationId: "getSharedOrder",
+              responses: { "204": { description: "ok" } },
+            },
+          },
+        };
+        at(doc, "paths")["/v1/shared-orders/{id}"] = {
+          $ref: "#/components/pathItems/SharedParams",
+          parameters: [{ $ref: "#/components/parameters/OrderIdPath" }],
+        };
+      },
+    ],
+    [
+      "a non-empty operationless templated Path Item missing its path parameter",
+      'path template expression "{id}" has no matching path parameter',
+      (doc) => {
+        at(doc, "paths")["/orders/{id}"] = { summary: "Restricted order" };
+      },
+    ],
+    [
+      "an inline callback operation with a duplicate operationId",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "paths", "/v2/orders/create", "post").callbacks = {
+          onOrderUpdate: {
+            "{$request.body#/callbackUrl}": {
+              post: {
+                operationId: firstId,
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        };
+      },
+    ],
+    [
+      "a referenced components.callbacks operation with a duplicate operationId",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "components").callbacks = {
+          OrderUpdate: {
+            "{$request.body#/callbackUrl}": {
+              post: {
+                operationId: firstId,
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        };
+        at(doc, "paths", "/v2/orders/create", "post").callbacks = {
+          onOrderUpdate: { $ref: "#/components/callbacks/OrderUpdate" },
+        };
+      },
+    ],
+    [
+      "a callback operation referencing an undefined security scheme",
+      'undefined security scheme "nonexistentAuth"',
+      (doc) => {
+        at(doc, "paths", "/v2/orders/create", "post").callbacks = {
+          onOrderUpdate: {
+            "{$request.body#/callbackUrl}": {
+              post: {
+                operationId: "onOrderUpdateCb",
+                security: [{ nonexistentAuth: [] }],
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        };
+      },
+    ],
+    [
+      "an unreferenced components.callbacks operation with a duplicate operationId",
+      'duplicate operationId "',
+      (doc) => {
+        const firstId = at(doc, "paths", "/v1/balance", "get").operationId;
+        at(doc, "components").callbacks = {
+          UnusedUpdate: {
+            "{$request.body#/callbackUrl}": {
+              post: {
+                operationId: firstId,
+                responses: { "200": { description: "ok" } },
+              },
+            },
+          },
+        };
+      },
+    ],
+  ];
+
+  for (const [name, expected, mutate] of invalidCases) {
+    it(`rejects ${name}`, () => {
+      const doc = load();
+      mutate(doc);
+      const violations = openApiViolations(doc);
+      expect(
+        violations.some((v) => v.includes(expected)),
+        `expected violation containing ${JSON.stringify(expected)}, got:\n${violations.join("\n") || "(none)"}`,
+      ).toBe(true);
+    });
+  }
+
+  it("accepts a path parameter defined on the path item instead of each operation", () => {
+    const doc = load();
+    const item = at(doc, "paths", "/v1/orders/{id}");
+    const get = at(item, "get");
+    item.parameters = get.parameters;
+    delete get.parameters;
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("accepts an operation overriding a path-item parameter with the same (name, in)", () => {
+    const doc = load();
+    const item = at(doc, "paths", "/v1/orders/{id}");
+    item.parameters = [{ $ref: "#/components/parameters/OrderIdPath" }];
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("accepts the same parameter name in different locations (path vs query)", () => {
+    const doc = load();
+    const params = at(doc, "paths", "/v1/orders/{id}", "get").parameters as unknown[];
+    params.push({ name: "id", in: "query", schema: { type: "string" } });
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("accepts a referenced Path Item with a non-overlapping local sibling operation", () => {
+    const doc = load();
+    at(doc, "components").pathItems = {
+      SharedOrderGet: {
+        parameters: [{ $ref: "#/components/parameters/OrderIdPath" }],
+        get: {
+          operationId: "getSharedOrder",
+          responses: { "204": { description: "ok" } },
+        },
+      },
+    };
+    at(doc, "paths")["/v1/shared-orders/{id}"] = {
+      $ref: "#/components/pathItems/SharedOrderGet",
+      post: {
+        operationId: "updateSharedOrder",
+        responses: { "204": { description: "ok" } },
+      },
+    };
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("accepts an empty templated Path Item without path parameters (OAS 3.1.1 §3.5)", () => {
+    const doc = load();
+    at(doc, "paths")["/orders/{id}"] = {};
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("accepts a valid operation callback with a unique operationId", () => {
+    const doc = load();
+    at(doc, "paths", "/v2/orders/create", "post").callbacks = {
+      onOrderUpdate: {
+        "{$request.body#/callbackUrl}": {
+          post: {
+            operationId: "onOrderUpdateCb",
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("handles a recursively self-referencing callback without looping", () => {
+    const doc = load();
+    at(doc, "components").callbacks = {
+      RecursiveEvent: {
+        "{$request.body#/callbackUrl}": {
+          post: {
+            operationId: "onRecursiveEvent",
+            callbacks: {
+              next: { $ref: "#/components/callbacks/RecursiveEvent" },
+            },
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    };
+    at(doc, "paths", "/v2/orders/create", "post").callbacks = {
+      onEvent: { $ref: "#/components/callbacks/RecursiveEvent" },
+    };
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("handles a recursively self-referencing Path Item without looping", () => {
+    const doc = load();
+    at(doc, "components").pathItems = {
+      Hook: {
+        get: {
+          operationId: "getOrdersHook",
+          callbacks: {
+            onEvent: {
+              "{$request.body#/callbackUrl}": {
+                $ref: "#/components/pathItems/Hook",
+              },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+    };
+    at(doc, "paths")["/orders"] = { $ref: "#/components/pathItems/Hook" };
+    expect(openApiViolations(doc)).toEqual([]);
+  });
+
+  it("rejects a recursively self-referencing callback Path Item with an overlapping local operation", () => {
+    const doc = load();
+    at(doc, "components").pathItems = {
+      Hook: {
+        get: {
+          operationId: "getOrdersHook",
+          callbacks: {
+            onEvent: {
+              "{$request.body#/callbackUrl}": {
+                $ref: "#/components/pathItems/Hook",
+                get: {
+                  operationId: "getOrdersHookCallback",
+                  responses: { "200": { description: "ok" } },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+    };
+    at(doc, "paths")["/orders"] = { $ref: "#/components/pathItems/Hook" };
+    const violations = openApiViolations(doc);
+    expect(
+      violations.some((v) => v.includes("overlaps with referenced #/components/pathItems/Hook")),
+      `expected overlap violation, got:\n${violations.join("\n") || "(none)"}`,
+    ).toBe(true);
+  });
+
+  it("rejects a recursively referenced Path Item chain with an overlapping inherited operation", () => {
+    const doc = load();
+    at(doc, "components").pathItems = {
+      HookBase: {
+        get: {
+          operationId: "getOrdersHookBase",
+          callbacks: {
+            onEvent: {
+              "{$request.body#/callbackUrl}": {
+                $ref: "#/components/pathItems/Hook",
+                get: {
+                  operationId: "getOrdersHookCallback",
+                  responses: { "200": { description: "ok" } },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "ok" } },
+        },
+      },
+      Hook: {
+        $ref: "#/components/pathItems/HookBase",
+      },
+    };
+    at(doc, "paths")["/orders"] = { $ref: "#/components/pathItems/Hook" };
+    const violations = openApiViolations(doc);
+    expect(
+      violations.some((v) => v.includes("overlaps with referenced #/components/pathItems/Hook")),
+      `expected overlap violation, got:\n${violations.join("\n") || "(none)"}`,
+    ).toBe(true);
   });
 });
 
@@ -1237,6 +1805,11 @@ describe("SMS snapshot response type compatibility (#436)", () => {
     };
   };
 
+  // #510: `otp_message_decoded` is documented but deliberately optional, so
+  // payloads from before it existed (cached reads, queued webhook retries)
+  // still fit. Every other field stays required.
+  const OPTIONAL_BY_DESIGN = ["otp_message_decoded"];
+
   for (const schemaName of [
     "V1OrderSummary",
     "V1OrderStatus",
@@ -1244,12 +1817,23 @@ describe("SMS snapshot response type compatibility (#436)", () => {
   ]) {
     it(`${schemaName} requires every always-emitted SMS snapshot field`, () => {
       const required = doc.components.schemas[schemaName]?.required ?? [];
+      const properties = Object.keys(
+        doc.components.schemas[schemaName]?.properties ?? {},
+      );
       expect(required).toContain("sms_revision");
       expect(required).toContain("otp_code");
       expect(required).toContain("otp_message");
       expect([...required].sort()).toEqual(
-        Object.keys(doc.components.schemas[schemaName]?.properties ?? {}).sort(),
+        properties.filter((name) => !OPTIONAL_BY_DESIGN.includes(name)).sort(),
       );
+    });
+
+    it(`${schemaName} documents otp_message_decoded as optional (#510)`, () => {
+      const schema = doc.components.schemas[schemaName];
+      expect(Object.keys(schema?.properties ?? {})).toContain(
+        "otp_message_decoded",
+      );
+      expect(schema?.required ?? []).not.toContain("otp_message_decoded");
     });
   }
 
@@ -1258,6 +1842,53 @@ describe("SMS snapshot response type compatibility (#436)", () => {
       expect(doc.components.schemas[schemaName]?.required ?? []).toContain(
         "otp_code",
       );
+    }
+  });
+
+  it("documents otp_message_decoded as bounded plain text covering hex and HTML-entity decoding on all four schemas and public docs", () => {
+    for (const schemaName of [
+      "V1OrderSummary",
+      "V1OrderStatus",
+      "V2OrderSummary",
+      "WebhookEventData",
+    ]) {
+      const schema = doc.components.schemas[schemaName];
+      const prop = schema?.properties?.otp_message_decoded as
+        | { description?: string }
+        | undefined;
+      const desc = (prop?.description ?? "").toLowerCase();
+      expect(desc, schemaName).toContain("plain text");
+      expect(desc, schemaName).toContain("never html markup");
+      expect(desc, schemaName).toContain("hex-encoded");
+      expect(desc, schemaName).toContain("html-entity");
+      expect(desc, schemaName).toContain("two passes");
+      expect(desc, schemaName).toContain("limited named set");
+      expect(desc, schemaName).toContain("remain literal");
+      expect(desc, schemaName).toContain("otp_message");
+      expect(desc, schemaName).toContain("raw");
+      expect(schema?.required ?? [], schemaName).not.toContain(
+        "otp_message_decoded",
+      );
+    }
+
+    const publicGuides: Array<[string, string]> = [
+      ["docs/ai.md", readFileSync(AI_MD_PATH, "utf8")],
+    ];
+    if (existsSync(LLMS_TXT_PATH)) {
+      publicGuides.push([
+        "apps/web/public/llms.txt",
+        readFileSync(LLMS_TXT_PATH, "utf8"),
+      ]);
+    }
+    for (const [label, content] of publicGuides) {
+      const lower = content.toLowerCase();
+      expect(lower, label).toContain("otp_message_decoded");
+      expect(lower, label).toContain("never html markup");
+      expect(lower, label).toContain("two passes");
+      expect(lower, label).toContain("limited named set");
+      expect(lower, label).toContain("remain literal");
+      expect(lower, label).toContain("without `sms_revision` changing");
+      expect(lower, label).toContain("queued webhook");
     }
   });
 });

@@ -46,7 +46,7 @@ The examples below read configuration from the environment — no secrets in sou
 
 ## Example 1 — Create a WhatsApp/Indonesia order, then wait for the OTP
 
-`client.orders.create` resolves an idempotency key up front and returns it on the result. `max_price` on `/v2` is a **USD decimal string** (floor-converted to IDR server-side). `waitForOtp` polls the FX-free `/v1` status for a classified code, so a `/v2` FX outage can never break OTP-waiting. An SMS can arrive with `otp_message` set and `otp_code` null; active-order reads and webhooks expose that message while the code-only helper keeps polling. Rapid SMS webhook deliveries are unordered; compare `sms_revision` and ignore an older code/message pair.
+`client.orders.create` resolves an idempotency key up front and returns it on the result. `max_price` on `/v2` is a **USD decimal string** (floor-converted to IDR server-side). Spell field names exactly: the API ignores a name it does not know, so a misspelt `max_price` sets no ceiling. `waitForOtp` polls the FX-free `/v1` status for a classified code, so a `/v2` FX outage can never break OTP-waiting. An SMS can arrive with `otp_message` set and `otp_code` null; active-order reads and webhooks expose that message while the code-only helper keeps polling. Rapid SMS webhook deliveries are unordered; compare `sms_revision` and ignore an older code/message pair.
 
 ```ts
 import { SmscodeClient, OtpTimeoutError, OrderTerminalError } from "@smscode/sdk";
@@ -91,7 +91,7 @@ try {
   if (err instanceof OtpTimeoutError || err instanceof OrderTerminalError) {
     const current = await client.v1.orders.get(order.id);
     if (current.can_finish) {
-      console.log("SMS received:", current.otp_message ?? "no classified code");
+      console.log("SMS received:", current.otp_message_decoded ?? current.otp_message ?? "no classified code");
       await client.orders.finish(order.id);
     } else if (current.can_cancel) {
       await client.orders.cancel(order.id);
@@ -117,7 +117,7 @@ const next = await client.orders.waitForOtp(order.id, {
   afterRevision: first.order.sms_revision,
   timeoutMs: 120_000,
 });
-console.log("latest SMS:", next.order.otp_message);
+console.log("latest SMS:", next.order.otp_message_decoded ?? next.order.otp_message);
 // `next.otpCode` can equal the old code when the follow-up had no classified
 // code. Inspect the exact message after U+0000 removal, then finish — do not
 // cancel after delivery.
@@ -184,13 +184,17 @@ async function handleDelivery(rawBody: string, signatureHeader: string) {
 
 ## Example 4 — Typed error handling + safe idempotent retry
 
-Catch `SmscodeError` subclasses to branch on failure type. On a failed **create**, reuse `error.idempotencyKey` — never mint a new key, or you risk a double charge.
+Catch `SmscodeError` subclasses to branch on failure type. On a transport error, timeout, or `409 REQUEST_IN_PROGRESS` during **create**, reuse `error.idempotencyKey` — never mint a new key, or you risk a double charge.
+
+For multi-quantity requests (`quantity > 1`), SMSCode checks `balance >= quantity * unit_price` at the first eligible tier before buying anything and refuses an unaffordable batch with `InsufficientBalanceError` (`409 INSUFFICIENT_BALANCE`, zero orders and zero charges on pre-debit refusal). Do not assume `409 INSUFFICIENT_BALANCE` released the key from the error code alone — after topping up, call `orders.create` with a fresh `idempotencyKey`. Because items run serially after the first debit, a concurrent spend on the same account, a pricier fallback after an upstream failure, an upstream error on later items, or a service restart can still return created `orders` with `failed_count > 0`; if a large batch times out on the client, retry with the SAME `idempotencyKey` (`409 REQUEST_IN_PROGRESS` while settling, then every created order if any succeeded, the recorded terminal error if it ended `FAILED` after a debit, or a fresh execution if a zero-ledger failure released the claim).
 
 ```ts
 import {
   SmscodeClient,
-  SmscodeError,
   InsufficientBalanceError,
+  NetworkError,
+  TimeoutError,
+  RequestInProgressError,
   RateLimitError,
 } from "@smscode/sdk";
 
@@ -207,11 +211,16 @@ try {
   console.log("Created:", orders[0]!.id);
 } catch (err) {
   if (err instanceof InsufficientBalanceError) {
-    console.error("Top up your balance, then retry.");
+    console.error("Top up your balance, then retry with a fresh idempotencyKey.");
   } else if (err instanceof RateLimitError) {
     console.error(`Rate limited — retry after ${err.retryAfterSeconds ?? "?"}s.`);
-  } else if (err instanceof SmscodeError && err.idempotencyKey) {
-    // Transient/unknown failure on a create: retry with the SAME key.
+  } else if (
+    (err instanceof NetworkError ||
+      err instanceof TimeoutError ||
+      err instanceof RequestInProgressError) &&
+    err.idempotencyKey
+  ) {
+    // Unknown outcome on a create: retry the exact same body with the SAME key.
     const { orders } = await client.orders.create(body, {
       idempotencyKey: err.idempotencyKey,
     });

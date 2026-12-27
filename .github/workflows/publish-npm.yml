@@ -1,0 +1,124 @@
+name: Publish npm SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Full 40-char lowercase hex commit SHA on main to publish'
+        type: string
+        required: true
+      expected_version:
+        description: 'Exact stable X.Y.Z SemVer version to publish'
+        type: string
+        required: true
+      expected_sha256:
+        description: 'Full 64-char lowercase hex SHA-256 digest of the expected tarball'
+        type: string
+        required: true
+      dry_run:
+        description: 'Verify build and digest without uploading or publishing'
+        type: boolean
+        required: true
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: publish-npm-${{ inputs.dry_run == true && 'dry' || 'live' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
+
+      - name: Build, pack, and verify tarball
+        id: verify
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: node scripts/verify-npm-pack.mjs --build --out-dir "$RUNNER_TEMP/npm-pack"
+
+      - name: Upload verified tarball
+        if: inputs.dry_run == false
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarball
+          path: ${{ steps.verify.outputs.tarball_path }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: false
+
+  publish:
+    needs: verify
+    if: inputs.dry_run == false
+    runs-on: ubuntu-26.04
+    environment:
+      name: npm-publish
+      url: https://www.npmjs.com/package/@smscode/sdk
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sparse checkout verifier script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/verify-npm-pack.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Download verified tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/npm-pack
+          digest-mismatch: error
+
+      - name: Re-verify downloaded tarball and registry freshness
+        env:
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: node scripts/verify-npm-pack.mjs --verify-artifact --tarball-dir "$RUNNER_TEMP/npm-pack"
+
+      - name: Publish tarball with OIDC provenance
+        working-directory: ${{ runner.temp }}/npm-pack
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          : > "$RUNNER_TEMP/empty.npmrc"
+          env -u NODE_AUTH_TOKEN -u NPM_TOKEN -u NPM_CONFIG_USERCONFIG \
+            npm publish "./smscode-sdk-${EXPECTED_VERSION}.tgz" \
+              --ignore-scripts \
+              --userconfig "$RUNNER_TEMP/empty.npmrc" \
+              --globalconfig /dev/null \
+              --registry https://registry.npmjs.org \
+              --access public \
+              --provenance

@@ -2,10 +2,11 @@
  * Webhook configuration resource — `get` / `update` / `test`.
  *
  * Manages the account's outbound-webhook configuration: the delivery URL, the
- * signing secret, and the auto-disable status. The config carries NO money, so
- * the `/v1` and `/v2` surfaces are byte-identical (no `meta.fx`); both are
- * exposed for API-surface symmetry (`client.webhook.*` defaults to `/v2`,
- * `client.v1.webhook.*` is the `/v1` alias).
+ * signing secret, and the disabled status (delivery is disabled automatically
+ * after repeated failures, or by SMSCode support). The config carries NO
+ * money, so the `/v1` and `/v2` surfaces are byte-identical (no `meta.fx`);
+ * both are exposed for API-surface symmetry (`client.webhook.*` defaults to
+ * `/v2`, `client.v1.webhook.*` is the `/v1` alias).
  *
  * **Security note:** `get`/`update` return `webhook_secret` in CLEAR TEXT so you
  * can re-verify your local signature check — treat the response as sensitive and
@@ -45,8 +46,10 @@ class WebhookResource {
    * Set or clear the delivery URL and/or signing secret.
    *
    * Send at least one of `webhook_url` / `webhook_secret`; pass `""` to clear a
-   * field. A successful update also clears any auto-disable state. Not
-   * auto-retried (state-changing, no idempotency key).
+   * field. A successful update also clears the disable marker, whether delivery
+   * was disabled automatically or by SMSCode support, and resets the failure
+   * counter; that does not configure delivery (with no `webhook_url`, nothing
+   * is sent). Not auto-retried (state-changing, no idempotency key).
    */
   async update(body: UpdateWebhookBody): Promise<WebhookConfig> {
     const { data } = await this.request<WebhookConfig>(

@@ -5,6 +5,43 @@ All notable changes to the `smscode` Python SDK are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-12-27
+
+### Added
+
+- Order reads and SMS webhooks carry `otp_message_decoded`, read like the other
+  fields with `order.get("otp_message_decoded")`: plain text when the API can
+  decode `otp_message` (a hex-encoded SMS that it recognizes, or HTML entities
+  that it supports), and `None` otherwise. An encoded message can therefore still
+  come with `None`; `otp_message` stays the raw text. Order reads decode at read
+  time, so the value can change without a new `sms_revision`. A webhook carries a
+  snapshot. Treat it as plain text, never as HTML.
+
+### Fixed
+
+- `"otp_message_decoded" in order` says whether the API sent that field. It works
+  for orders and for every other result that you read with `result["field"]`, and
+  raised `KeyError: 0` before. The results of `finish`, `resend` and the webhook
+  calls now have `get` too.
+
+### Documentation
+
+- After a transport error, a timeout or `409 REQUEST_IN_PROGRESS` on a create,
+  retry the exact same body with the same idempotency key. After
+  `409 INSUFFICIENT_BALANCE`, top up and start a new attempt with a fresh key.
+- For `quantity > 1` the balance must cover the whole batch at the first eligible
+  offer before anything is bought. `failed_count` counts the items that were not
+  filled after that.
+- SMSCode support can also disable webhook delivery: `webhook_disabled_reason` is
+  then `admin_disabled`. Any successful webhook update clears it.
+- The API ignores a request field it does not know. The 1.3.0 entry below calls
+  request bodies strict; that holds for the contract, not for the server.
+  `orders.create` passes every name on as you wrote it: a misspelt `max_price`
+  leaves the order without a price ceiling, and it can be charged at the live
+  price.
+- `phone_number` comes in two forms: usually digits with the country code first,
+  for some orders with a leading `+`. Accept both.
+
 ## [1.3.0] — 2026-10-28
 
 ### Added

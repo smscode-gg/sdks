@@ -575,12 +575,29 @@ paths:
         valid only with `catalog_product_id`.
 
 
-        This is an idempotent write — send an `idempotency-key` header to make
-        retries safe. Errors: `422 VALIDATION_ERROR` (bad/missing parameters),
-        `422 NO_OFFER_AVAILABLE` (no offer matches the product and policy),
-        `422 PROVIDER_ERROR` (an upstream provider rejected the order),
-        `422 IDEMPOTENCY_KEY_REUSED` (key reused with a different body),
-        `409 INSUFFICIENT_BALANCE` (balance too low), and
+        This is an idempotent write — send an `Idempotency-Key` header to make
+        retries safe. For `quantity > 1`, when the first eligible offer reaches
+        debit, SMSCode checks `balance >= quantity * unit_price` before buying
+        anything; an unaffordable batch is refused with `409 INSUFFICIENT_BALANCE`
+        with zero orders and zero charges (on routed requests, a higher-ranked
+        tier whose single unit already exceeds the balance is still skipped,
+        while a tier whose single unit is affordable but whose full batch is not
+        refuses the batch rather than downgrading to a cheaper tier). Once the
+        first item is debited, items execute serially: a concurrent spend on the
+        same account, a fallback to a pricier offer after an upstream failure, an
+        upstream provider error on a later item, or a service restart can still
+        return `200` with the created `orders` and `failed_count` counting
+        unfilled items. If a large batch times out on the client, replay with
+        the same `Idempotency-Key` (`409 REQUEST_IN_PROGRESS` while settling,
+        then `200` with every created order if any succeeded, the recorded
+        terminal error if it ended `FAILED` after a debit, or a fresh execution
+        if a zero-ledger failure released the claim). After a
+        `409 INSUFFICIENT_BALANCE`, do not assume the key was released from the
+        error code alone — use a fresh `Idempotency-Key` after topping up. Errors: `422 VALIDATION_ERROR`
+        (bad/missing parameters), `422 NO_OFFER_AVAILABLE` (no offer matches the
+        product and policy), `422 PROVIDER_ERROR` (an upstream provider rejected
+        the order), `422 IDEMPOTENCY_KEY_REUSED` (key reused with a different
+        body), `409 INSUFFICIENT_BALANCE` (balance too low), and
         `409 REQUEST_IN_PROGRESS` (a request with this key is still settling).
         Abuse-guard throttling surfaces as `429 TEMP_BANNED_ABUSE_GUARD`.
       parameters:
@@ -1482,7 +1499,26 @@ paths:
         receipt.
 
 
-        Idempotent — send an `idempotency-key` header to make retries safe.
+        Idempotent — send an `Idempotency-Key` header to make retries safe. For
+        `quantity > 1`, when the first eligible offer reaches debit, SMSCode
+        checks `balance >= quantity * unit_price` (in canonical IDR) before
+        buying anything; an unaffordable batch is refused with
+        `409 INSUFFICIENT_BALANCE` with zero orders and zero charges (on routed
+        requests, a higher-ranked tier whose single unit already exceeds the
+        balance is still skipped, while a tier whose single unit is affordable
+        but whose full batch is not refuses the batch rather than downgrading to
+        a cheaper tier). Once the first item is debited, items execute serially:
+        a concurrent spend on the same account, a fallback to a pricier offer
+        after an upstream failure, an upstream provider error on a later item, or
+        a service restart can still return `200` with the created `orders` and
+        `failed_count` counting unfilled items. If a large batch times out on
+        the client, replay with the same `Idempotency-Key`
+        (`409 REQUEST_IN_PROGRESS` while settling, then `200` with every created
+        order if any succeeded, the recorded terminal error if it ended `FAILED`
+        after a debit, or a fresh execution if a zero-ledger failure released
+        the claim). After a
+        `409 INSUFFICIENT_BALANCE`, do not assume the key was released from the
+        error code alone — use a fresh `Idempotency-Key` after topping up.
         Errors: `422 VALIDATION_ERROR` (bad/missing parameters),
         `422 NO_OFFER_AVAILABLE` (no offer matches the product and policy),
         `422 PROVIDER_ERROR` (an upstream provider rejected the order),
@@ -1951,7 +1987,7 @@ paths:
       description: >-
         Return the saved outbound-webhook configuration for your account: the
         delivery `webhook_url`, the signing `webhook_secret`, and the
-        auto-disable status (`webhook_disabled_at`, `webhook_disabled_reason`,
+        disabled status (`webhook_disabled_at`, `webhook_disabled_reason`,
         `webhook_consecutive_failures`).
 
 
@@ -2011,8 +2047,11 @@ paths:
         for a field to clear it. The `webhook_url` must be `https://` and may
         not resolve to a private/reserved/internal address. On the first time a
         URL is set without a secret, a signing secret is generated
-        automatically. Any successful update also clears the auto-disable state
-        (re-enabling delivery and resetting the failure counter).
+        automatically. Any successful update also clears the disable marker
+        (`webhook_disabled_at` and `webhook_disabled_reason`), whether delivery
+        was disabled automatically or by SMSCode support, and resets the
+        failure counter. Clearing the marker does not mean delivery is
+        configured: with an empty `webhook_url`, nothing is sent.
       requestBody:
         required: true
         content:
@@ -2252,6 +2291,7 @@ paths:
 # (the configured `webhook_url`), not endpoints you call on us. Each is an
 # HTTP POST your endpoint must accept and answer 2xx; a non-2xx (or transport
 # failure) is retried, and 10 consecutive failures auto-disable delivery.
+# SMSCode support can also disable delivery for an account.
 webhooks:
   orderEvent:
     post:
@@ -2264,7 +2304,10 @@ webhooks:
         (`order.completed`, `order.expired`, `order.canceled`). A delivered SMS
         may have `otp_code: null` with a non-null `otp_message`. Multiple SMS
         events are self-consistent snapshots but may arrive out of order; do not
-        infer SMS chronology from webhook delivery order.
+        infer SMS chronology from webhook delivery order. An
+        `order.otp_received` with a newer `sms_revision` can also correct a pair
+        already sent, when SMSCode later learns that its `otp_code` was taken
+        from a hex-encoded SMS; apply it like any newer pair.
         Authenticated, when a `webhook_secret` is set, with the
         `X-Webhook-Signature` header — the lowercase-hex `sha256=<hmac>` of the
         **raw request body** keyed by your secret. Verify the signature, then
@@ -3018,8 +3061,10 @@ components:
           examples: [Telkomsel]
         phone_number:
           type: [string, 'null']
-          description: The rented phone number, once assigned.
-          examples: ['+6281234567890']
+          description: >-
+            The rented phone number, once assigned. Usually digits with the country code first; some orders have a leading `+`, so
+            accept both forms.
+          examples: ['6281234567890', '+6281234567890']
         amount:
           type: integer
           format: int64
@@ -3037,6 +3082,17 @@ components:
             The latest received SMS body after U+0000 removal. It can be
             non-null while `otp_code` is null when delivery succeeds without a
             classified code.
+          examples: ['Your code is 123456']
+        otp_message_decoded:
+          type: [string, 'null']
+          description: >-
+            Plain-text decoded form of `otp_message` when `otp_message` is a
+            hex-encoded SMS that decodes with affirmative evidence or when bounded
+            HTML-entity decoding (at most two passes over numeric references and a
+            limited named set) changes `otp_message`; `null` otherwise. Unsupported
+            named entities or deeper escape layers may remain literal. Always plain
+            text (never HTML markup — render or escape as plain text). `otp_message`
+            stays the raw stored text after U+0000 removal.
           examples: ['Your code is 123456']
         sms_revision:
           type: integer
@@ -3123,6 +3179,17 @@ components:
             The latest received SMS body after U+0000 removal. It can be
             non-null while `otp_code` is null when delivery succeeds without a
             classified code.
+          examples: ['Your code is 123456']
+        otp_message_decoded:
+          type: [string, 'null']
+          description: >-
+            Plain-text decoded form of `otp_message` when `otp_message` is a
+            hex-encoded SMS that decodes with affirmative evidence or when bounded
+            HTML-entity decoding (at most two passes over numeric references and a
+            limited named set) changes `otp_message`; `null` otherwise. Unsupported
+            named entities or deeper escape layers may remain literal. Always plain
+            text (never HTML markup — render or escape as plain text). `otp_message`
+            stays the raw stored text after U+0000 removal.
           examples: ['Your code is 123456']
         sms_revision:
           type: integer
@@ -3217,6 +3284,7 @@ components:
           description: >-
             Routed-path price guard in **IDR** minor units (integer): skip
             offers above this price. Valid only with `catalog_product_id`.
+            Spell the name exactly: an unknown field is ignored.
           examples: [800000]
         prefer_provider:
           type: [string, 'null']
@@ -3246,7 +3314,13 @@ components:
           minimum: 1
           maximum: 100
           default: 1
-          description: How many numbers to order in one request (1–100).
+          description: >-
+            How many numbers to order in one request (1–100). For `quantity > 1`,
+            the account balance must cover `quantity * unit_price` at the first
+            eligible offer before any item is bought, or the request returns
+            `409 INSUFFICIENT_BALANCE` with zero charges. Items are fulfilled
+            serially; send an `Idempotency-Key` so client timeouts can safely
+            replay.
           examples: [1]
 
     V1CreateOrderItem:
@@ -3268,8 +3342,10 @@ components:
           $ref: '#/components/schemas/OrderStatusEnum'
         phone_number:
           type: [string, 'null']
-          description: The rented phone number, once assigned.
-          examples: ['+6281234567890']
+          description: >-
+            The rented phone number, once assigned. Usually digits with the country code first; some orders have a leading `+`, so
+            accept both forms.
+          examples: ['6281234567890', '+6281234567890']
         otp_code:
           type: [string, 'null']
           description: Always `null` on a fresh create (no SMS yet).
@@ -3340,7 +3416,11 @@ components:
     V1CreateOrderResult:
       type: object
       title: V1CreateOrderResult
-      description: The result of a `POST /v1/orders/create` call.
+      description: >-
+        The result of a `POST /v1/orders/create` call. For `quantity > 1`,
+        partial fulfillment is possible when a concurrent spend, a pricier
+        post-debit fallback, an upstream failure, or a service restart prevents
+        later items from completing.
       required: [orders, failed_count]
       x-smscode-tested-closed: true
       properties:
@@ -3353,7 +3433,10 @@ components:
           type: integer
           format: int32
           minimum: 0
-          description: How many requested orders failed to be created.
+          description: >-
+            How many requested items were not filled (due to upstream provider
+            failures, concurrent account spend after the first debit, pricier
+            post-debit fallback, or a service restart).
           examples: [0]
 
     V1CancelOrderResult:
@@ -3443,6 +3526,7 @@ components:
             Optional cost ceiling in **IDR** minor units (integer). If the live
             reactivation cost exceeds it, the request is refused with
             `422 VALIDATION_ERROR`.
+            Spell the name exactly: an unknown field is ignored.
           examples: [800000]
 
     V1ReactivateOptions:
@@ -3505,8 +3589,10 @@ components:
           examples: [Telkomsel]
         phone_number:
           type: [string, 'null']
-          description: The rented phone number, once assigned.
-          examples: ['+6281234567890']
+          description: >-
+            The rented phone number, once assigned. Usually digits with the country code first; some orders have a leading `+`, so
+            accept both forms.
+          examples: ['6281234567890', '+6281234567890']
         amount:
           $ref: '#/components/schemas/V2Money'
         otp_code:
@@ -3521,6 +3607,17 @@ components:
             The latest received SMS body after U+0000 removal. It can be
             non-null while `otp_code` is null when delivery succeeds without a
             classified code.
+          examples: ['Your code is 123456']
+        otp_message_decoded:
+          type: [string, 'null']
+          description: >-
+            Plain-text decoded form of `otp_message` when `otp_message` is a
+            hex-encoded SMS that decodes with affirmative evidence or when bounded
+            HTML-entity decoding (at most two passes over numeric references and a
+            limited named set) changes `otp_message`; `null` otherwise. Unsupported
+            named entities or deeper escape layers may remain literal. Always plain
+            text (never HTML markup — render or escape as plain text). `otp_message`
+            stays the raw stored text after U+0000 removal.
           examples: ['Your code is 123456']
         sms_revision:
           type: integer
@@ -3622,6 +3719,7 @@ components:
             Routed-path price guard as a **USD decimal string** (e.g. `"0.50"`),
             floor-converted to IDR at the boundary. Valid only with
             `catalog_product_id`. Parse/format as a decimal, never a float.
+            Spell the name exactly: an unknown field is ignored.
           examples: ['0.50']
         prefer_provider:
           type: [string, 'null']
@@ -3651,7 +3749,13 @@ components:
           minimum: 1
           maximum: 100
           default: 1
-          description: How many numbers to order in one request (1–100).
+          description: >-
+            How many numbers to order in one request (1–100). For `quantity > 1`,
+            the account balance must cover `quantity * unit_price` at the first
+            eligible offer before any item is bought, or the request returns
+            `409 INSUFFICIENT_BALANCE` with zero charges. Items are fulfilled
+            serially; send an `Idempotency-Key` so client timeouts can safely
+            replay.
           examples: [1]
 
     V2CreateOrderItem:
@@ -3673,8 +3777,10 @@ components:
           $ref: '#/components/schemas/OrderStatusEnum'
         phone_number:
           type: [string, 'null']
-          description: The rented phone number, once assigned.
-          examples: ['+6281234567890']
+          description: >-
+            The rented phone number, once assigned. Usually digits with the country code first; some orders have a leading `+`, so
+            accept both forms.
+          examples: ['6281234567890', '+6281234567890']
         otp_code:
           type: [string, 'null']
           description: Always `null` on a fresh create (no SMS yet).
@@ -3742,7 +3848,11 @@ components:
     V2CreateOrderResult:
       type: object
       title: V2CreateOrderResult
-      description: The result of a `POST /v2/orders/create` call.
+      description: >-
+        The result of a `POST /v2/orders/create` call. For `quantity > 1`,
+        partial fulfillment is possible when a concurrent spend, a pricier
+        post-debit fallback, an upstream failure, or a service restart prevents
+        later items from completing.
       required: [orders, failed_count]
       x-smscode-tested-closed: true
       properties:
@@ -3755,7 +3865,10 @@ components:
           type: integer
           format: int32
           minimum: 0
-          description: How many requested orders failed to be created.
+          description: >-
+            How many requested items were not filled (due to upstream provider
+            failures, concurrent account spend after the first debit, pricier
+            post-debit fallback, or a service restart).
           examples: [0]
 
     V2CancelResult:
@@ -3805,6 +3918,7 @@ components:
             floor-converted to IDR at the boundary. If the live reactivation cost
             exceeds it, the request is refused with `422 VALIDATION_ERROR`. Parse
             and format as a decimal, never a float.
+            Spell the name exactly: an unknown field is ignored.
           examples: ['0.50']
 
     V2ReactivateOptions:
@@ -3870,15 +3984,18 @@ components:
           type: [string, 'null']
           format: date-time
           description: >-
-            RFC 3339 timestamp at which delivery was auto-disabled after
-            repeated failures, or `null` if active. Any successful `PATCH`
-            re-enables delivery (clears this back to `null`).
+            RFC 3339 timestamp at which delivery was disabled, or `null` if it
+            is not disabled. Any successful `PATCH` clears it. `null` does not
+            mean delivery is configured: with no `webhook_url`, nothing is sent.
           examples: [null]
         webhook_disabled_reason:
           type: [string, 'null']
           description: >-
-            Why delivery was auto-disabled (e.g.
-            `consecutive_failed_user_endpoint`), or `null` if active.
+            Why delivery is disabled, or `null` if it is not disabled:
+            `consecutive_failed_user_endpoint` (disabled automatically after
+            repeated failures) or `admin_disabled` (disabled by SMSCode
+            support). Treat unknown values as disabled. `null` does not mean
+            delivery is configured: with no `webhook_url`, nothing is sent.
           examples: [null]
         webhook_consecutive_failures:
           type: integer
@@ -3955,7 +4072,7 @@ components:
             - order.expired
             - order.canceled
           x-enum-descriptions:
-            order.otp_received: A novel SMS arrived; the parsed code may be null.
+            order.otp_received: A novel SMS arrived, or an earlier pair was corrected; the parsed code may be null.
             order.completed: The order was completed.
             order.expired: The order expired before completion.
             order.canceled: The order was canceled (and refunded).
@@ -3990,8 +4107,10 @@ components:
           examples: [90210]
         phone_number:
           type: [string, 'null']
-          description: The rented phone number, when assigned.
-          examples: ['+6281234567890']
+          description: >-
+            The rented phone number, when assigned. Usually digits with the country code first; some orders have a leading `+`, so
+            accept both forms.
+          examples: ['6281234567890', '+6281234567890']
         otp_code:
           type: [string, 'null']
           description: >-
@@ -4006,6 +4125,17 @@ components:
             The exact SMS text after U+0000 removal for this
             `order.otp_received` commit, when available. It can be non-null
             while `otp_code` is null.
+          examples: ['Your code is 123456']
+        otp_message_decoded:
+          type: [string, 'null']
+          description: >-
+            Plain-text decoded form of `otp_message` when `otp_message` is a
+            hex-encoded SMS that decodes with affirmative evidence or when bounded
+            HTML-entity decoding (at most two passes over numeric references and a
+            limited named set) changes `otp_message`; `null` otherwise. Unsupported
+            named entities or deeper escape layers may remain literal. Always plain
+            text (never HTML markup — render or escape as plain text). `otp_message`
+            stays the raw stored text after U+0000 removal.
           examples: ['Your code is 123456']
         sms_revision:
           type: [integer, 'null']

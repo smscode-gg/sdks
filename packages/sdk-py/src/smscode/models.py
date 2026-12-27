@@ -8,6 +8,19 @@ from smscode.errors import InvalidResponseError
 from smscode.money import Money
 
 
+class _Answer:
+    raw: dict[str, Any]
+
+    def __getitem__(self, key: str) -> Any:
+        return self.raw[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.raw
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.raw.get(key, default)
+
+
 @dataclass(frozen=True)
 class V2Fx:
     pair: str
@@ -18,7 +31,7 @@ class V2Fx:
 
 
 @dataclass(frozen=True)
-class ExchangeRate:
+class ExchangeRate(_Answer):
     pair: str
     rate: int | str
     base_currency: str | None = None
@@ -26,15 +39,9 @@ class ExchangeRate:
     rate_as_of: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
-
 
 @dataclass(frozen=True)
-class Country:
+class Country(_Answer):
     id: int
     name: str
     code: str | None = None
@@ -43,41 +50,23 @@ class Country:
     active: bool = True
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
-
 
 @dataclass(frozen=True)
-class Service:
+class Service(_Answer):
     id: int
     name: str
     code: str
     active: bool = True
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
-
 
 @dataclass(frozen=True)
-class Operator:
+class Operator(_Answer):
     operator_id: int | None
     code: str
     name: str | None = None
     local_name: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
-
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
 
 
 @dataclass(frozen=True)
@@ -98,17 +87,11 @@ class OrderCapabilities:
 
 
 @dataclass(frozen=True)
-class Order:
+class Order(_Answer):
     raw: dict[str, Any]
     capabilities: OrderCapabilities
     amount: Money | int | None = None
     fx: V2Fx | None = None
-
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
 
 
 @dataclass(frozen=True)
@@ -117,28 +100,22 @@ class CreatedOrder(Order):
 
 
 @dataclass(frozen=True)
-class FinishResult:
+class FinishResult(_Answer):
     order_id: int
     status: str
     raw: dict[str, Any]
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
 
 @dataclass(frozen=True)
-class ResendResult:
+class ResendResult(_Answer):
     order_id: int
     status: str
     raw: dict[str, Any]
     resent: bool | None = None
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
 
 @dataclass(frozen=True)
-class WebhookConfig:
+class WebhookConfig(_Answer):
     webhook_url: str | None
     webhook_secret: str | None
     webhook_disabled_at: str | None
@@ -146,17 +123,11 @@ class WebhookConfig:
     webhook_consecutive_failures: int
     raw: dict[str, Any]
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
 
 @dataclass(frozen=True)
-class WebhookTestResult:
+class WebhookTestResult(_Answer):
     status_code: int
     raw: dict[str, Any]
-
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
 
     @property
     def status(self) -> int:
@@ -170,20 +141,14 @@ class BalanceV2:
 
 
 @dataclass(frozen=True)
-class BalanceV1:
+class BalanceV1(_Answer):
     balance: int
     currency: str = "IDR"
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
 
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
-
 
 @dataclass(frozen=True)
-class Product:
+class Product(_Answer):
     id: int
     name: str | None
     country_id: int | None
@@ -195,12 +160,6 @@ class Product:
     operator_id: int | None = None
     operator_name: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
-
-    def __getitem__(self, key: str) -> Any:
-        return self.raw[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.raw.get(key, default)
 
 
 @dataclass(frozen=True)
